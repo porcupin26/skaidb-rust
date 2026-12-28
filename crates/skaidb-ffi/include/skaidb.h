@@ -129,7 +129,9 @@ void skaidb_client_free(skaidb_client_t *client);
  * statement is sent: the database (skaidb_client_use_database, or a USE
  * statement through skaidb_execute), then a SET CONSISTENCY override, then
  * the scan budget (a SET SCAN BUDGET statement, or
- * skaidb_client_set_scan_budget_rows — one setting, the later wins). SET ...
+ * skaidb_client_set_scan_budget_rows — one setting, the later wins), then
+ * the search wait (SET SEARCH WAIT ON, or skaidb_client_set_search_wait —
+ * one setting too; SET SEARCH WAIT OFF clears it as well). SET ...
  * DEFAULT clears a setting. If the new connection refuses one of them, the
  * statement fails with that error and so does every one after it: none runs
  * in another database or under other settings. A USE that finds the
@@ -149,6 +151,13 @@ void skaidb_client_set_consistency(skaidb_client_t *client, skaidb_consistency_t
 /* SET SCAN BUDGET ROWS n (0 = SET SCAN BUDGET DEFAULT), replayed after
  * reconnects. */
 skaidb_status_t skaidb_client_set_scan_budget_rows(skaidb_client_t *client, uint64_t rows);
+
+/* Nonzero: SET SEARCH WAIT ON — the session's INSERT, UPDATE and DELETE
+ * outside a transaction answer once their rows are searchable (bounded by
+ * the statement timeout; past it the write fails saying it is applied but
+ * not confirmed searchable). Zero: SET SEARCH WAIT DEFAULT. Replayed after
+ * reconnects; a pool resets it for its next borrower. */
+skaidb_status_t skaidb_client_set_search_wait(skaidb_client_t *client, int on);
 
 /* The endpoint the live connection uses ("host:port"), malloc'd. */
 char *skaidb_client_endpoint_dup(const skaidb_client_t *client);
@@ -181,7 +190,11 @@ skaidb_status_t skaidb_client_reconnect(skaidb_client_t *client);
  * once. A conflict on the last run is returned: SKAIDB_ERR_SERVER with
  * skaidb_last_error_is_transaction_conflict() true. Nothing else is run
  * again: a refused `begin` (the body does not run), a body that failed, any
- * other COMMIT error.
+ * other COMMIT error. A COMMIT refused for anything but a conflict is
+ * returned after a ROLLBACK, which ends what a server before 0.354.8 may
+ * have left open; if that ROLLBACK is refused too, the connection is closed
+ * and the next call dials. (Any COMMIT sent through skaidb_execute is
+ * followed by that ROLLBACK the same way.)
  *
  * While the transaction is open a lost connection is not replaced — on a new
  * connection the rest of it would commit statement by statement — so the
@@ -209,9 +222,30 @@ skaidb_status_t skaidb_transaction(skaidb_client_t *client, const char *begin, u
  * Like skaidb_last_error(), it speaks for the call that just failed. */
 bool skaidb_last_error_is_transaction_conflict(void);
 
+/* Whether the calling thread's last error is a statement the connection was
+ * lost under and that was not sent again (see skaidb_execute): the server
+ * may have applied it, or not, so running it again may apply it twice. Like
+ * skaidb_last_error(), it speaks for the call that just failed. */
+bool skaidb_last_error_is_outcome_unknown(void);
+
 /* ---- statements ------------------------------------------------------- */
 
-/* Any statement — DDL, DML, SELECT, CALL, SHOW. */
+/* Any statement — DDL, DML, SELECT, CALL, SHOW.
+ *
+ * A connection lost under a statement — sent, never answered — is replaced,
+ * and the statement sent again on the new one only when it is a read (a
+ * SELECT, SHOW, EXPLAIN, DESCRIBE or VALUES that calls no nextval/setval),
+ * a USE, a SET CONSISTENCY / SET SCAN BUDGET or a BEGIN. Anything else may
+ * have been applied before the loss and is not sent again: the call returns
+ * SKAIDB_ERR_IO and skaidb_last_error_is_outcome_unknown() is true (the
+ * message reads "connection error: connection lost; the statement may or
+ * may not have been applied …") — check before running it again; the next
+ * call dials. The prepared-statement execute, batch and pipeline calls below
+ * do the same (a pipeline is sent again only when every statement in it is
+ * a read); preparing a statement executes nothing and is always sent again.
+ * A stream is never sent again once its request has left: a read lost under
+ * it fails with the plain connection error, anything else with the error
+ * above (docs/PROTOCOL.md §6, rule 16). */
 skaidb_status_t skaidb_execute(skaidb_client_t *client, const char *sql, skaidb_result_t **out);
 skaidb_status_t skaidb_execute_with(skaidb_client_t *client, const char *sql,
                                     skaidb_consistency_t consistency, skaidb_result_t **out);

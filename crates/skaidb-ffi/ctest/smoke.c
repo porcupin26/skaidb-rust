@@ -349,6 +349,25 @@ int main(void) {
     ASSERT(skaidb_value_get_int(skaidb_result_cell(r, 0, 0)) == 4);
     skaidb_result_free(r);
 
+    /* The search wait: a write answers once its rows are searchable (the
+     * index refreshes hourly on its own), kept across a reconnect. */
+    CHECK(skaidb_execute(c, "DROP TABLE IF EXISTS cffi_sw", &r));
+    skaidb_result_free(r);
+    CHECK(skaidb_execute(c, "CREATE TABLE cffi_sw (PRIMARY KEY (id))", &r));
+    skaidb_result_free(r);
+    CHECK(skaidb_execute(c, "CREATE SEARCH INDEX cffi_sw_fts ON cffi_sw (body) WITH (refresh_ms = 3600000)", &r));
+    skaidb_result_free(r);
+    CHECK(skaidb_client_set_search_wait(c, 1));
+    CHECK(skaidb_client_reconnect(c));
+    CHECK(skaidb_execute(c, "INSERT INTO cffi_sw (id, body) VALUES (1, 'quokka')", &r));
+    skaidb_result_free(r);
+    CHECK(skaidb_execute(c, "SELECT count(*) FROM cffi_sw WHERE MATCH(body, 'quokka')", &r));
+    ASSERT(skaidb_value_get_int(skaidb_result_cell(r, 0, 0)) == 1);
+    skaidb_result_free(r);
+    CHECK(skaidb_client_set_search_wait(c, 0));
+    CHECK(skaidb_execute(c, "DROP TABLE cffi_sw", &r));
+    skaidb_result_free(r);
+
     /* A pool hands every borrower its own session state: one borrower's
      * scan budget and open transaction are not the next one's. */
     pool = skaidb_pool_new(1, eps, 1, user, password, NULL, NULL);
@@ -461,6 +480,7 @@ int main(void) {
     ASSERT(skaidb_transaction(c, NULL, 2, txn_body, &run) == SKAIDB_ERR_SERVER);
     ASSERT(skaidb_last_error_is_transaction_conflict());
     ASSERT(strstr(skaidb_last_error(), "transaction conflict:") != NULL);
+    ASSERT(!skaidb_last_error_is_outcome_unknown());
     ASSERT(run.runs == 2 && txn_n(c) == 42);
     run = (struct txn_run){other, 0, 0, 1}; /* the body fails: rolled back, its error kept */
     ASSERT(skaidb_transaction(c, NULL, 3, txn_body, &run) == SKAIDB_ERR_SERVER);

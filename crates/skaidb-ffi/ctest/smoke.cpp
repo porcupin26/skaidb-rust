@@ -118,6 +118,15 @@ int main() {
         ASSERT(first && first->size() == 2);
     }
     ASSERT(c.execute("SELECT count(*) FROM cppffi_smoke")[0][0].as_int() == 4);
+    // The search wait: a write answers once its rows are searchable.
+    c.execute("DROP TABLE IF EXISTS cppffi_sw");
+    c.execute("CREATE TABLE cppffi_sw (PRIMARY KEY (id))");
+    c.execute("CREATE SEARCH INDEX cppffi_sw_fts ON cppffi_sw (body) WITH (refresh_ms = 3600000)");
+    c.set_search_wait(true);
+    c.execute("INSERT INTO cppffi_sw (id, body) VALUES (1, 'quokka')");
+    ASSERT(c.execute("SELECT count(*) FROM cppffi_sw WHERE MATCH(body, 'quokka')")[0][0].as_int() == 1);
+    c.set_search_wait(false);
+    c.execute("DROP TABLE cppffi_sw");
     // A CALL whose body EMITs is answered with every set in one frame, even
     // when streamed: the stream starts on the first set, next_set() walks
     // the rest.
@@ -244,6 +253,7 @@ int main() {
             ASSERT(false);
         } catch (const skaidb::Error &e) {
             ASSERT(dynamic_cast<const skaidb::TransactionConflict *>(&e) != nullptr);
+            ASSERT(dynamic_cast<const skaidb::OutcomeUnknown *>(&e) == nullptr);
         }
         c.execute("ROLLBACK"); // nothing open: nothing to discard
         ASSERT(n() == 41);

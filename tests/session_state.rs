@@ -67,6 +67,10 @@ struct World {
     old_server: bool,
     /// A statement the connection is closed under, unanswered (once).
     lose_under: Option<String>,
+    /// A statement the connection is closed under AFTER it was applied,
+    /// unanswered (once): a member that dies between running a statement
+    /// and sending its answer.
+    lose_after: Option<String>,
     /// Statements answered with an error: text → message.
     refuse: HashMap<String, String>,
     /// Close new connections before the handshake.
@@ -329,13 +333,15 @@ fn serve(
             }
             ClientRequest::ExecuteBatch { id, rows, consistency } => {
                 let mut affected = 0;
+                let mut lost = false;
                 for params in &rows {
                     let sql = bound(&prepared[id as usize], params);
-                    if answer(&mut w, serial, &sql, consistency).is_some() {
-                        affected += 1;
+                    match answer(&mut w, serial, &sql, consistency) {
+                        Some(_) => affected += 1,
+                        None => lost = true,
                     }
                 }
-                Some(vec![Response::Mutation { affected }])
+                (!lost).then(|| vec![Response::Mutation { affected }])
             }
             ClientRequest::QueryStream { sql, consistency, .. } => {
                 answer(&mut w, serial, &sql, consistency).map(|r| match r {
@@ -381,8 +387,19 @@ fn bound(sql: &str, params: &[Value]) -> String {
 }
 
 /// The peer's answer to one statement on connection `serial`; `None` when
-/// the connection is to be closed under it instead.
+/// the connection is to be closed under it instead — before it ran
+/// (`lose_under`) or after (`lose_after`).
 fn answer(world: &mut World, serial: usize, sql: &str, level: Consistency) -> Option<Response> {
+    if world.lose_after.as_deref() == Some(sql) {
+        world.lose_after = None;
+        run(world, serial, sql, level);
+        return None;
+    }
+    run(world, serial, sql, level)
+}
+
+/// [`answer`] without `lose_after`.
+fn run(world: &mut World, serial: usize, sql: &str, level: Consistency) -> Option<Response> {
     world.sessions[serial].statements.push(sql.to_string());
     if world.lose_under.as_deref() == Some(sql) {
         world.lose_under = None;
@@ -397,8 +414,12 @@ fn answer(world: &mut World, serial: usize, sql: &str, level: Consistency) -> Op
     let upper: Vec<String> = words.iter().map(|w| w.to_ascii_uppercase()).collect();
     let upper: Vec<&str> = upper.iter().map(String::as_str).collect();
     if let Some(message) = world.refuse.get(sql) {
-        // A refused COMMIT has ended the transaction too.
-        if upper.first() == Some(&"COMMIT") {
+        // A COMMIT refused as a conflict has ended the transaction.
+        // Refused any other way — a row a PostgreSQL-port transaction held
+        // past the wait, a statement timeout, a privilege, the ops gate — it
+        // is still open, as on a server before 0.354.8 (docs/PROTOCOL.md §6,
+        // rule 6): the driver is written for those too.
+        if upper.first() == Some(&"COMMIT") && message.starts_with("transaction conflict:") {
             world.sessions[serial].pending = None;
         }
         return Some(Response::Error(message.clone()));
@@ -666,6 +687,91 @@ fn the_typed_scan_budget_and_the_statement_are_one_setting() {
     peer.lose(3);
     assert_eq!(ran(&mut c).scan_budget, None);
     assert_eq!(peer.statements(4), [SELECT]);
+}
+
+/// `SET SEARCH WAIT ON` is the session's too: a replaced connection gets
+/// it back after the consistency and the scan budget, `… OFF` and
+/// `… DEFAULT` clear the note, and `set_search_wait` and the statement are
+/// one setting. Without it a write the application had asked to answer
+/// once searchable answered at once after a member's restart.
+#[test]
+fn search_wait_is_put_back_on_a_replaced_connection() {
+    let peer = Peer::new();
+    let mut c = peer.connect();
+    c.execute("SET CONSISTENCY ALL").unwrap();
+    c.execute("SET SCAN BUDGET ROWS 9").unwrap();
+    c.execute("set search wait on; -- writes answer once searchable").unwrap();
+    peer.lose(0);
+    ran(&mut c);
+    assert_eq!(
+        peer.statements(1),
+        ["SET CONSISTENCY ALL", "SET SCAN BUDGET ROWS 9", "set search wait on", SELECT]
+    );
+    c.execute("SET CONSISTENCY DEFAULT").unwrap();
+    c.execute("SET SCAN BUDGET DEFAULT").unwrap();
+    // Off: no longer put back.
+    c.execute("SET SEARCH WAIT OFF").unwrap();
+    peer.lose(1);
+    ran(&mut c);
+    assert_eq!(peer.statements(2), [SELECT]);
+    // The method, then cleared by the statement.
+    c.set_search_wait(true).unwrap();
+    peer.lose(2);
+    ran(&mut c);
+    assert_eq!(peer.statements(3), ["SET SEARCH WAIT ON", SELECT]);
+    c.execute("SET SEARCH WAIT DEFAULT").unwrap();
+    peer.lose(3);
+    ran(&mut c);
+    assert_eq!(peer.statements(4), [SELECT]);
+    // The statement, then cleared by the method.
+    c.execute("SET SEARCH WAIT ON").unwrap();
+    c.set_search_wait(false).unwrap();
+    peer.lose(4);
+    ran(&mut c);
+    assert_eq!(peer.statements(5), [SELECT]);
+    // One the server refused was never the session's.
+    peer.refuse("SET SEARCH WAIT ON", "SET SEARCH WAIT needs a driver connection");
+    assert!(c.execute("SET SEARCH WAIT ON").is_err());
+    peer.allow("SET SEARCH WAIT ON");
+    peer.lose(5);
+    ran(&mut c);
+    assert_eq!(peer.statements(6), [SELECT]);
+}
+
+/// A `SET SEARCH WAIT` lost under its connection is sent again on a new
+/// one, as a `SET SCAN BUDGET` is: it sets the same state again.
+#[test]
+fn a_search_wait_lost_under_its_connection_is_sent_again() {
+    let peer = Peer::new();
+    let mut c = peer.connect();
+    peer.world().lose_under = Some("SET SEARCH WAIT ON".into());
+    c.execute("SET SEARCH WAIT ON").unwrap();
+    assert_eq!(peer.arrived("SET SEARCH WAIT ON"), 2);
+    peer.lose(1);
+    ran(&mut c);
+    assert_eq!(peer.statements(2), ["SET SEARCH WAIT ON", SELECT]);
+}
+
+/// A borrower's `SET SEARCH WAIT ON` is not the next borrower's: the pool
+/// puts it back with one `SET SEARCH WAIT DEFAULT`, and a borrower that
+/// turned it off again costs nothing.
+#[test]
+fn a_pool_puts_back_a_borrowers_search_wait() {
+    let peer = Peer::new();
+    let pool = plain_pool(&peer, 1);
+    pool.with(|c| c.execute("SET SEARCH WAIT ON").map(|_| ())).unwrap();
+    pool.with(|c| Ok(ran(c))).unwrap();
+    assert_eq!(peer.statements(0), ["SET SEARCH WAIT ON", "SET SEARCH WAIT DEFAULT", SELECT]);
+    pool.with(|c| {
+        c.set_search_wait(true)?;
+        c.set_search_wait(false)
+    })
+    .unwrap();
+    pool.with(|c| Ok(ran(c))).unwrap();
+    assert_eq!(
+        peer.statements(0)[3..],
+        ["SET SEARCH WAIT ON", "SET SEARCH WAIT DEFAULT", SELECT]
+    );
 }
 
 /// A statement in a pipeline sets the session's state as it does alone.
@@ -1438,6 +1544,112 @@ fn the_helper_leaves_no_transaction_noted() {
     assert_eq!(ran(&mut c).conn, 5);
 }
 
+/// The rows the peer has committed — read before any assertion, so that a
+/// failing one does not panic with the peer's lock held (its drop would
+/// panic again, and abort every test).
+fn committed(peer: &Peer) -> Vec<i64> {
+    peer.world().rows.clone()
+}
+
+/// What a server before 0.354.8 answers a COMMIT that waited out a row a
+/// PostgreSQL-port transaction held — with the transaction still open.
+const HELD: &str = "lock not available: a row of table \"notes\" is held by a transaction that did not end within 60 s — the statement did nothing; is a client holding a transaction open?";
+
+/// A COMMIT refused for anything but a conflict, which a server before
+/// 0.354.8 may answer with the transaction still open, is followed by a
+/// ROLLBACK — by hand and in the helper alike: the error is the COMMIT's,
+/// nothing is run again, and the next statement runs on its own. Left
+/// open, it was buffered into the transaction: acknowledged, never
+/// committed, and every later BEGIN refused.
+#[test]
+fn a_commit_refused_for_anything_but_a_conflict_ends_the_transaction() {
+    let refusals = [
+        HELD,
+        "resource limit: statement timeout: exceeded storage.statement_timeout_secs waiting for a row of table \"notes\" that another transaction holds",
+        "permission denied: Insert on Database(\"default\")",
+    ];
+    for message in refusals {
+        let peer = Peer::new();
+        let mut c = peer.connect();
+        c.execute("BEGIN").unwrap();
+        c.execute(&insert(1)).unwrap();
+        peer.refuse("COMMIT", message);
+        assert_eq!(server_error(&c.execute("COMMIT").unwrap_err()), message);
+        assert_eq!(peer.statements(0), ["BEGIN".to_string(), insert(1), "COMMIT".into(), "ROLLBACK".into()]);
+        c.execute(&insert(2)).unwrap();
+        assert_eq!(committed(&peer), [2], "the next statement went into the transaction ({message})");
+
+        let err = c.transaction(3, |c| c.execute(&insert(3)).map(|_| ())).unwrap_err();
+        assert_eq!(server_error(&err), message);
+        assert_eq!(peer.statements(0)[5..], ["BEGIN".to_string(), insert(3), "COMMIT".into(), "ROLLBACK".into()]);
+        peer.allow("COMMIT");
+        c.execute(&insert(4)).unwrap();
+        c.transaction(1, |c| c.execute(&insert(5)).map(|_| ())).unwrap();
+        assert_eq!(committed(&peer), [2, 4, 5]);
+        assert_eq!(peer.sessions(), 1);
+    }
+}
+
+/// The ROLLBACK after such a COMMIT refused too — the ops gate refuses
+/// both: the connection is given up, which ends the session on the server
+/// and its transaction with it; the next statement dials.
+#[test]
+fn a_rollback_refused_after_a_refused_commit_gives_the_connection_up() {
+    let peer = Peer::new();
+    let mut c = peer.connect();
+    let busy = "overloaded: rate limited, retry";
+    peer.refuse("COMMIT", busy);
+    peer.refuse("ROLLBACK", busy);
+    let err = c.transaction(3, |c| c.execute(&insert(1)).map(|_| ())).unwrap_err();
+    assert_eq!(server_error(&err), busy);
+    peer.allow("COMMIT");
+    peer.allow("ROLLBACK");
+    peer.wait_ended(0);
+    c.execute(&insert(2)).unwrap();
+    assert_eq!(peer.sessions(), 2);
+    assert_eq!(committed(&peer), [2]);
+}
+
+/// A conflict has ended the transaction on every server, and a COMMIT lost
+/// with its connection may have been applied: neither is followed by a
+/// ROLLBACK.
+#[test]
+fn a_conflict_or_a_commit_lost_with_its_connection_sends_no_rollback() {
+    let peer = Peer::new();
+    let mut c = peer.connect();
+    peer.refuse("COMMIT", "transaction conflict: row 1 changed");
+    assert!(c.transaction(2, |c| c.execute(&insert(1)).map(|_| ())).unwrap_err().is_transaction_conflict());
+    c.execute("BEGIN").unwrap();
+    c.execute(&insert(2)).unwrap();
+    assert!(c.execute("COMMIT").unwrap_err().is_transaction_conflict());
+    peer.allow("COMMIT");
+    peer.world().lose_under = Some("COMMIT".into());
+    let err = c.transaction(1, |c| c.execute(&insert(3)).map(|_| ())).unwrap_err();
+    assert!(lost(&err).contains("outcome is unknown"), "{err}");
+    assert_eq!(peer.arrived("ROLLBACK"), 0);
+}
+
+/// A borrower whose own COMMIT is refused for anything but a conflict
+/// leaves no transaction for the next borrower, on a server before 0.354.8
+/// too.
+#[test]
+fn a_borrower_s_refused_commit_leaves_no_transaction_in_the_pool() {
+    let peer = Peer::new();
+    let pool = plain_pool(&peer, 1);
+    peer.refuse("COMMIT", HELD);
+    let err = pool
+        .with(|c| {
+            c.execute("BEGIN")?;
+            c.execute(&insert(1))?;
+            c.execute("COMMIT").map(|_| ())
+        })
+        .unwrap_err();
+    assert_eq!(server_error(&err), HELD);
+    peer.allow("COMMIT");
+    pool.with(|c| c.execute(&insert(2)).map(|_| ())).unwrap();
+    assert_eq!(committed(&peer), [2], "the next borrower's INSERT is in the open transaction");
+}
+
 /// A statement sent as a stream is read like one sent through `execute`:
 /// its `USE` is the session's, its `BEGIN` opens a transaction, and the
 /// `ROLLBACK` of one lost with its connection is answered here.
@@ -1460,4 +1672,152 @@ fn statements_sent_as_streams_change_the_session_too() {
     assert_eq!(c.query_stream("ROLLBACK").unwrap().count(), 0);
     assert_eq!(peer.sessions(), 2);
     assert_eq!(ran(&mut c).session(), (2, "other", None, None));
+}
+
+// ---- a statement lost under its connection (rule 16) -------------------------
+
+/// The error says the statement may have been applied, and it is not sent
+/// again.
+fn outcome_unknown(e: &DriverError) {
+    assert!(e.is_outcome_unknown(), "{e}");
+    assert!(
+        lost(e).starts_with("connection lost; the statement may or may not have been applied"),
+        "{e}"
+    );
+}
+
+/// A write the member applied before its connection went — before it
+/// could answer — is not sent again on a new connection, where it would
+/// be applied a second time: it fails saying the outcome is unknown, and
+/// the row is there once. The next statement dials as usual.
+#[test]
+fn a_write_lost_after_it_applied_is_not_sent_again() {
+    let peer = Peer::new();
+    let mut client = peer.connect();
+    peer.world().lose_after = Some(insert(1));
+    let e = client.execute(&insert(1)).unwrap_err();
+    outcome_unknown(&e);
+    assert_eq!(peer.arrived(&insert(1)), 1);
+    assert_eq!(peer.world().rows, vec![1]);
+    let after = ran(&mut client);
+    assert_eq!((after.conn, after.rows), (1, 1), "the next statement dials");
+}
+
+/// Every statement that is not a read is told apart the same way: a
+/// `CALL`, DDL, an `UPDATE` that computes from the row, a write led by
+/// `WITH`, a `SELECT` that draws from a sequence.
+#[test]
+fn no_statement_but_a_read_is_sent_again() {
+    let peer = Peer::new();
+    let mut client = peer.connect();
+    for sql in [
+        "CALL tally()",
+        "CREATE TABLE more (PRIMARY KEY (id))",
+        "UPDATE notes SET n = n + 1 WHERE id = 1",
+        "WITH gone AS (SELECT id FROM notes) DELETE FROM notes WHERE id IN (SELECT id FROM gone)",
+        "SELECT nextval('ids')",
+    ] {
+        peer.world().lose_under = Some(sql.into());
+        let e = client.execute(sql).unwrap_err();
+        outcome_unknown(&e);
+        assert_eq!(peer.arrived(sql), 1, "{sql} was sent again");
+    }
+}
+
+/// A read lost under its connection is sent again on a new one: running
+/// it twice applies nothing.
+#[test]
+fn a_read_lost_under_its_connection_is_sent_again() {
+    let peer = Peer::new();
+    let mut client = peer.connect();
+    client.execute(&insert(1)).unwrap();
+    peer.world().lose_after = Some(SELECT.into());
+    let read = ran(&mut client);
+    assert_eq!((read.conn, read.rows), (1, 1));
+    assert_eq!(peer.arrived(SELECT), 2);
+    // A `USE` sets the same state again: sent again too.
+    peer.world().lose_after = Some("USE app".into());
+    client.execute("USE app").unwrap();
+    assert_eq!(peer.arrived("USE app"), 2);
+    assert_eq!(ran(&mut client).database, "app");
+    // A `BEGIN` too: what it opened ended with the connection.
+    peer.world().lose_under = Some("BEGIN".into());
+    client.execute("BEGIN").unwrap();
+    assert_eq!(peer.arrived("BEGIN"), 2);
+    client.execute(&insert(2)).unwrap();
+    client.execute("COMMIT").unwrap();
+    assert_eq!(peer.world().rows, vec![1, 2]);
+}
+
+/// A prepared write, and a batch of them, the same way; a prepared read
+/// is sent again.
+#[test]
+fn a_prepared_write_lost_after_it_applied_is_not_sent_again() {
+    let peer = Peer::new();
+    let mut client = peer.connect();
+    let mut stmt = client.prepare("INSERT INTO notes (id) VALUES (?)").unwrap();
+    peer.world().lose_after = Some(insert(5));
+    let e = client.execute_prepared(&mut stmt, &[Value::Int(5)]).unwrap_err();
+    outcome_unknown(&e);
+    assert_eq!(peer.arrived(&insert(5)), 1);
+
+    peer.world().lose_after = Some(insert(8));
+    let e = client
+        .execute_batch(&mut stmt, vec![vec![Value::Int(7)], vec![Value::Int(8)]])
+        .unwrap_err();
+    outcome_unknown(&e);
+    assert_eq!((peer.arrived(&insert(7)), peer.arrived(&insert(8))), (1, 1));
+    assert_eq!(peer.world().rows, vec![5, 7, 8]);
+
+    let mut read = client.prepare(SELECT).unwrap();
+    peer.world().lose_after = Some(SELECT.into());
+    let r = ran_of(client.execute_prepared(&mut read, &[]).unwrap());
+    assert_eq!(r.rows, 3);
+    assert_eq!(peer.arrived(SELECT), 2);
+}
+
+/// A pipeline is sent again only when every statement in it is a read.
+#[test]
+fn a_pipeline_holding_a_write_is_not_sent_again() {
+    let peer = Peer::new();
+    let mut client = peer.connect();
+    peer.world().lose_after = Some(insert(9));
+    let e = client.pipeline(&[SELECT, &insert(9)]).unwrap_err();
+    outcome_unknown(&e);
+    assert_eq!(peer.arrived(&insert(9)), 1);
+    assert_eq!(peer.world().rows, vec![9]);
+
+    peer.world().lose_after = Some(SELECT.into());
+    let out = client.pipeline(&[SELECT, SELECT]).unwrap();
+    assert_eq!(out.len(), 2);
+    assert_eq!(peer.arrived(SELECT), 4, "1 + the read pipeline, sent twice");
+}
+
+/// A streamed write lost before its answer says the same.
+#[test]
+fn a_streamed_write_lost_after_it_applied_says_its_outcome_is_unknown() {
+    let peer = Peer::new();
+    let mut client = peer.connect();
+    peer.world().lose_after = Some(insert(10));
+    let e = client.query_stream(&insert(10)).map(|_| ()).unwrap_err();
+    outcome_unknown(&e);
+    assert_eq!(peer.arrived(&insert(10)), 1);
+    assert_eq!(ran(&mut client).rows, 1);
+}
+
+/// A stream is not sent again once its request has left, whatever it is:
+/// a read lost under it fails with the plain connection error — not the
+/// outcome-unknown one, which would say a read may have applied something
+/// — and the next statement dials.
+#[test]
+fn a_streamed_read_lost_under_its_connection_fails_as_a_plain_connection_error() {
+    let peer = Peer::new();
+    let mut client = peer.connect();
+    client.execute(&insert(11)).unwrap();
+    peer.world().lose_after = Some(SELECT.into());
+    let e = client.query_stream(SELECT).map(|_| ()).unwrap_err();
+    assert!(matches!(e, DriverError::Io(_)), "{e}");
+    assert!(!e.is_outcome_unknown(), "{e}");
+    assert_eq!(peer.arrived(SELECT), 1);
+    assert_eq!(ran(&mut client).rows, 1);
 }

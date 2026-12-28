@@ -11,7 +11,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
 cd "$root"
 cargo build -q -p skaidb-ffi -p skaidb-server
-lib=target/debug/libskaidb.a
+debug="${CARGO_TARGET_DIR:-target}/debug"
+lib="$debug/libskaidb.a"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/skaidb-ctest.XXXXXX")
 srv=""
 cleanup() {
@@ -20,7 +21,8 @@ cleanup() {
 }
 trap cleanup EXIT
 if [[ -z "${SKAIDB_ENDPOINT:-}" ]]; then
-  base=$((20000 + RANDOM % 20000))
+  # Keep all four listeners below Linux's default ephemeral port range.
+  base=$((20000 + RANDOM % 10000))
   cat > "$tmp/skaidb.toml" <<CFG
 [server]
 bind_addr = "127.0.0.1"
@@ -37,12 +39,22 @@ prometheus_port = $((base + 3))
 [mqtt]
 enabled = false
 CFG
-  target/debug/skaidb --config "$tmp/skaidb.toml" > "$tmp/server.log" 2>&1 &
+  "$debug/skaidb" --config "$tmp/skaidb.toml" > "$tmp/server.log" 2>&1 &
   srv=$!
-  for _ in $(seq 1 150); do
-    if (exec 3<>"/dev/tcp/127.0.0.1/$base") 2>/dev/null; then break; fi
+  ready=false
+  for ((i = 0; i < 150; i++)); do
+    if ! kill -0 "$srv" 2>/dev/null; then break; fi
+    if (exec 3<>"/dev/tcp/127.0.0.1/$base") 2>/dev/null; then
+      ready=true
+      break
+    fi
     sleep 0.2
   done
+  if [[ "$ready" != true ]]; then
+    echo "FFI smoke server failed to listen on 127.0.0.1:$base" >&2
+    cat "$tmp/server.log" >&2
+    exit 1
+  fi
   export SKAIDB_ENDPOINT="127.0.0.1:$base" SKAIDB_USER=ctest SKAIDB_PASSWORD=ctestpw
 fi
 libs="-lpthread -ldl -lm"

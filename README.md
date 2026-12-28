@@ -23,7 +23,7 @@ is tested with:
 
 ```toml
 [dependencies]
-skaidb = "0.349"
+skaidb = "0.369"
 ```
 
 Kerberos (GSSAPI) logins are behind the `kerberos` feature, which links the
@@ -32,7 +32,7 @@ MIT krb5 library through `cross-krb5`. Install the development headers first
 macOS and Windows) and enable the feature:
 
 ```toml
-skaidb = { version = "0.349", features = ["kerberos"] }
+skaidb = { version = "0.369", features = ["kerberos"] }
 ```
 
 The feature is off by default and never builds on static musl targets.
@@ -143,11 +143,26 @@ node accepting TCP while unhealthy does not swallow the attempt. skaidb is
 leaderless, so any member serves any statement.
 
 When a statement hits a transport error (broken pipe, reset, EOF) the
-driver dials another endpoint, re-authenticates, re-sends its `Hello`,
-gives the session its state back (below) and **retries the statement
-once**. This is transparent, and it means a non-idempotent statement can
-run twice if the node died after applying it but before answering.
-`reconnect()` does the same on demand, for a pool or a caller with its own
+server may have run it before the connection went. The driver dials
+another endpoint, re-authenticates, re-sends its `Hello` and gives the
+session its state back (below). It sends the statement again on the new
+connection **only when it is a read** — a `SELECT`, `SHOW`, `EXPLAIN`,
+`DESCRIBE` or `VALUES` that draws from no sequence — or a `USE`, a noted
+`SET CONSISTENCY` / `SET SCAN BUDGET` / `SET SEARCH WAIT` or a `BEGIN`, which apply nothing.
+Anything else — a write, a `CALL`, a DDL statement, a `COMMIT` — is not
+sent again, where it would be applied twice if the node died after
+applying it but before answering: it fails with a
+`DriverError::Io` whose message starts with `connection lost; the
+statement may or may not have been applied`
+(`DriverError::is_outcome_unknown()`, `OUTCOME_UNKNOWN_PREFIX`). Check
+whether it was applied before running it again; the next statement dials
+as usual. `execute_prepared`, `execute_batch` and `pipeline` follow the
+same rule (a pipeline is sent again only when every statement in it is a
+read); `prepare` executes nothing and is always sent again. A
+`query_stream` is never sent again once its request has left: a read
+lost under it fails with the plain connection error, anything else with
+the error above.
+`reconnect()` dials the same way on demand, for a pool or a caller with its own
 retry policy. Prepared statements do not survive a reconnect; see
 [Prepared statements](#prepared-statements) for how the driver hides that.
 A connection from a [balanced pool](#a-pool-balanced-across-members)
@@ -165,7 +180,8 @@ connection, the driver notes and gives back to the connection that
 replaces it, before the statement is sent: the database — the one given to
 `with_database` / `use_database`, or entered by a `USE <db>` statement
 sent through `execute` — then a `SET CONSISTENCY …` override, then the
-scan budget (`SET SCAN BUDGET …`, or [`set_scan_budget_rows`](#scan-budget)).
+scan budget (`SET SCAN BUDGET …`, or [`set_scan_budget_rows`](#scan-budget)),
+then the search wait (`SET SEARCH WAIT ON`, or [`set_search_wait`](#search-wait)).
 The last statement of each kind the server accepted is the one kept, and
 `SET … DEFAULT` clears it. If the new connection refuses one of them — the
 database was dropped meanwhile — the statement fails with that error, and
@@ -346,8 +362,9 @@ serially, in order, with ordinary session semantics (a `USE` mid-batch
 affects the statements after it). Per-statement failures come back
 **inline** as `Response::Error(msg)` entries at that statement's index — a
 failed statement does not stop the ones after it, and the call itself
-returns `Ok`. The whole batch is retried once on a fresh connection if the
-node dies mid-flight, with the same idempotency caveat as `execute`.
+returns `Ok`. If the node dies mid-flight the whole batch is sent again on
+a fresh connection when every statement in it is a read; otherwise the call
+fails with the outcome-unknown error of `execute`.
 
 ```rust
 let out = client.pipeline(&["INSERT INTO t (id) VALUES (1)", "INSERT INTO t (id) VALUES (1)"])?;
@@ -480,6 +497,26 @@ or both — is the same setting and is replayed the same way: the later of
 the method and the statement is the session's budget, and `SET SCAN BUDGET
 DEFAULT` clears either.
 
+## Search wait
+
+```rust
+impl Client {
+    pub fn set_search_wait(&mut self, on: bool) -> Result<(), DriverError>;
+}
+```
+
+With `true`, runs `SET SEARCH WAIT ON`: every INSERT, UPDATE or DELETE
+the session runs outside a transaction answers only once its rows are
+searchable on the members its write level covers (bounded by the
+server's statement timeout; past it the write answers that it is applied
+but not confirmed searchable). `false` runs `SET SEARCH WAIT DEFAULT`:
+writes answer when applied, searchable near-real-time. Replayed after
+every reconnect, and reset by a pool for its next borrower; a `SET SEARCH
+WAIT …` statement sent through `execute` is the same setting. No effect
+inside a transaction. Turn it on only once every member runs a release
+that knows it: replayed to a member of an earlier release it is refused,
+and so is every statement after it on that connection.
+
 ## Connection pool
 
 ```rust
@@ -513,11 +550,11 @@ the time are dropped when returned.
 
 **Every borrower gets the pool's own session state**: the pool's database
 (`default`, where every connection starts, for a pool that names none), no
-consistency override and no scan budget of an earlier borrower, the pool's
+consistency override, no scan budget and no search wait of an earlier borrower, the pool's
 consistency level, and no transaction open. When a connection comes back
 changed, `release` puts it back before it is pooled — `ROLLBACK` for a
 transaction left open, `USE` for the database, `SET SCAN BUDGET DEFAULT`,
-`SET CONSISTENCY DEFAULT` — sending only what is needed, so a borrower
+`SET SEARCH WAIT DEFAULT`, `SET CONSISTENCY DEFAULT` — sending only what is needed, so a borrower
 that changed nothing costs no round trip. A connection that cannot be put
 back (a server before 0.349 refuses `SET CONSISTENCY DEFAULT`; the
 connection is gone) is closed instead of pooled. So a `USE` or a `SET` on a
@@ -775,6 +812,13 @@ let left = client.transaction(3, |c| {
   from the opening statement — the first argument is how many runs in all
   (at least one) — and returns the last conflict. The closure can therefore
   run more than once: keep what it does outside the database repeatable.
+- Any other `COMMIT` error is returned as it is, never run again. The
+  transaction is over: a server ends it whatever refused the `COMMIT`, and
+  for a server before 0.354.8 — which kept it open after a refusal that
+  did not reach it, a wait for a held row that gave up among them — the
+  driver sends a `ROLLBACK` first. If that is refused too, the connection
+  is given up, which ends the session on the server, and the next
+  statement dials.
 - `client.transaction_with("BEGIN ATOMIC PARTITION (tenant = 't1')", 3, |c|
   …)` gives the opening statement, for a cluster.
 - While the helper's transaction is open a lost connection is **not**
@@ -798,6 +842,9 @@ error — to a statement that is exactly `COMMIT [TRANSACTION]` or `ROLLBACK
 - `COMMIT` fails, saying that nothing was committed — or, when the
   connection was lost under the `COMMIT` itself, that the outcome is
   unknown;
+- a `COMMIT` the server refuses for anything but a conflict is followed by
+  a `ROLLBACK` sent by the driver, as in the helper, so that nothing stays
+  open on a server before 0.354.8;
 - after either, the next statement dials as usual. `reconnect()` is
   refused while the transaction is open.
 
@@ -841,6 +888,20 @@ The `examples/` directory of the crate holds:
   statements (`cargo run --release --example bench -- <addr> <user> <pass> <mode> <ops> <threads>`).
 - `abench.rs` — a barrier-started, time-boxed load generator with optional TLS
   (`--tls-ca` / `--tls-insecure`), used for the encryption A/B benchmark.
+- `workloads.rs` — pgbench-style workloads over the native protocol,
+  prepared once per connection, one connection per client, run for a fixed
+  time
+  (`cargo run --release --example workloads -- <addr> <user> <password-file> <database> <script> <clients> <secs>`).
+  Scripts: `sel` (a read by key), `idx` (a read through an index), `rng` (an
+  aggregate over 100 keys), `upd` (one UPDATE), `ins` (one INSERT), `own` (a
+  transaction of an UPDATE and an INSERT), `tpcb` (a TPC-B-like
+  transaction). It reads tables you load yourself, at a fixed scale:
+  `accounts` (`aid` 1..=1,000,000, `bid`, `abalance`, and `ref` = aid × 7919
+  mod 1,000,003 with an index on it), `tellers` (`tid` 1..=100), `branches`
+  (`bid` 1..=10) and `history` keyed by `hid`. pgbench's own `-i` makes
+  different tables; loaded once, the same data serves a pgbench run over the
+  PostgreSQL port beside this one. A transaction refused at its `COMMIT` as
+  a conflict runs again from its `BEGIN`, at most 50 tries in all.
 
 ## License
 

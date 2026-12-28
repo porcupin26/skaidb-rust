@@ -528,6 +528,17 @@ pub unsafe extern "C" fn skaidb_client_set_scan_budget_rows(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn skaidb_client_set_search_wait(client: *mut skaidb_client, on: c_int) -> skaidb_status {
+    match client_mut(client) {
+        Ok(c) => match c.set_search_wait(on != 0) {
+            Ok(()) => SKAIDB_OK,
+            Err(e) => fail_driver(e),
+        },
+        Err(s) => s,
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn skaidb_client_endpoint_dup(client: *const skaidb_client) -> *mut c_char {
     if client.is_null() {
         return ptr::null_mut();
@@ -583,6 +594,23 @@ pub extern "C" fn skaidb_last_error_is_transaction_conflict() -> bool {
     })
 }
 
+/// What [`fail_driver`] writes in front of a connection error's message.
+const CONNECTION_ERROR_PREFIX: &str = "connection error: ";
+
+/// Whether the calling thread's last error is a statement the connection
+/// was lost under and that was not sent again: it may have been applied,
+/// or not (the header's `skaidb_last_error_is_outcome_unknown`;
+/// docs/PROTOCOL.md §6, rule 16).
+#[no_mangle]
+pub extern "C" fn skaidb_last_error_is_outcome_unknown() -> bool {
+    LAST_ERROR.with(|e| {
+        e.borrow().to_str().is_ok_and(|msg| {
+            msg.strip_prefix(CONNECTION_ERROR_PREFIX)
+                .is_some_and(|io| io.starts_with(skaidb::OUTCOME_UNKNOWN_PREFIX))
+        })
+    })
+}
+
 /// The header's `skaidb_transaction_fn`.
 pub type skaidb_transaction_fn =
     Option<unsafe extern "C" fn(client: *mut skaidb_client, user: *mut c_void) -> skaidb_status>;
@@ -632,8 +660,12 @@ pub unsafe extern "C" fn skaidb_transaction(
             return status;
         }
         left -= 1;
+        // A COMMIT that failed has ended the transaction too: refused as a
+        // conflict on every server, and refused any other way the driver
+        // follows it with a ROLLBACK (a server before 0.354.8 may leave the
+        // transaction open then), giving the connection up if that is
+        // refused too. The COMMIT's error is the one reported.
         let committed = (*client).0.execute("COMMIT");
-        // A COMMIT that failed has ended the transaction too.
         (*client).0.pin_transaction(false);
         match committed {
             Ok(_) => return SKAIDB_OK,
@@ -2017,5 +2049,94 @@ mod tests {
                 skaidb_value_free(v);
             }
         }
+    }
+
+    /// A scripted member for [`a_write_lost_after_it_applied_reads_as_outcome_unknown`]:
+    /// it applies an INSERT and closes the connection unanswered.
+    fn lose_after_insert(
+        mut s: std::net::TcpStream,
+        inserts: &std::sync::Mutex<Vec<String>>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use skaidb_proto::{
+            decode_client_request, read_frame, tag_response, write_frame, AuthChallenge,
+            AuthFinish, AuthOutcome, AuthStart, ClientRequest,
+        };
+        let start = AuthStart::decode(&read_frame(&mut s)?)?;
+        let challenge = AuthChallenge {
+            salt: b"outcome-unknown".to_vec(),
+            iterations: 1,
+            server_nonce: format!("{}peer", start.client_nonce),
+        };
+        write_frame(&mut s, &challenge.encode())?;
+        AuthFinish::decode(&read_frame(&mut s)?)?;
+        write_frame(&mut s, &AuthOutcome::Ok { server_signature: [0; 32] }.encode())?;
+        loop {
+            let (tag, request) = decode_client_request(&read_frame(&mut s)?)?;
+            let response = match request {
+                ClientRequest::Query { sql, .. } if sql.starts_with("INSERT") => {
+                    inserts.lock().unwrap().push(sql);
+                    let _ = s.shutdown(std::net::Shutdown::Both);
+                    return Ok(());
+                }
+                ClientRequest::Query { .. } => Response::Rows {
+                    columns: vec!["n".into()],
+                    rows: vec![vec![Value::Int(inserts.lock().unwrap().len() as i64)]],
+                },
+                _ => Response::Ddl,
+            };
+            let mut out = Vec::new();
+            if let Some(id) = tag {
+                tag_response(&mut out, id);
+            }
+            out.extend_from_slice(&response.encode());
+            write_frame(&mut s, &out)?;
+        }
+    }
+
+    #[test]
+    fn a_write_lost_after_it_applied_reads_as_outcome_unknown() {
+        use std::sync::{Arc, Mutex};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = CString::new(listener.local_addr().unwrap().to_string()).unwrap();
+        let inserts = Arc::new(Mutex::new(Vec::new()));
+        let seen = inserts.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming().flatten() {
+                let seen = seen.clone();
+                std::thread::spawn(move || {
+                    let _ = lose_after_insert(conn, &seen);
+                });
+            }
+        });
+        unsafe {
+            let mut client = ptr::null_mut();
+            assert_eq!(skaidb_connect_anonymous(endpoint.as_ptr(), &mut client), SKAIDB_OK);
+            let mut result = ptr::null_mut();
+            let s = skaidb_execute(client, c"INSERT INTO notes (id) VALUES (1)".as_ptr(), &mut result);
+            assert_eq!(s, SKAIDB_ERR_IO);
+            assert!(result.is_null());
+            let msg = CStr::from_ptr(skaidb_last_error()).to_str().unwrap().to_string();
+            assert!(
+                msg.starts_with("connection error: connection lost; the statement may or may not have been applied"),
+                "{msg}"
+            );
+            assert!(skaidb_last_error_is_outcome_unknown(), "{msg}");
+            assert!(!skaidb_last_error_is_transaction_conflict());
+            assert_eq!(inserts.lock().unwrap().len(), 1, "the INSERT was sent again");
+            // The next statement dials and runs.
+            let s = skaidb_execute(client, c"SELECT count(*) FROM notes".as_ptr(), &mut result);
+            assert_eq!(s, SKAIDB_OK);
+            assert_eq!(skaidb_result_row_count(result), 1);
+            skaidb_result_free(result);
+            skaidb_client_free(client);
+        }
+        // A plain connection error and a server error are not it.
+        assert_eq!(
+            fail_driver(DriverError::Io(std::io::Error::other("broken pipe"))),
+            SKAIDB_ERR_IO
+        );
+        assert!(!skaidb_last_error_is_outcome_unknown());
+        fail_driver(DriverError::Server(skaidb::OUTCOME_UNKNOWN_PREFIX.into()));
+        assert!(!skaidb_last_error_is_outcome_unknown());
     }
 }

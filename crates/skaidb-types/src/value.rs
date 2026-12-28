@@ -139,6 +139,56 @@ impl Decimal {
     }
 }
 
+impl std::str::FromStr for Decimal {
+    type Err = ValueError;
+
+    /// A decimal as text: an optional sign, digits with an optional
+    /// fraction, and an optional exponent (`-12.50`, `.5`, `1e-3`). The
+    /// digits written are kept — `12.50` has scale 2 — and a value past the
+    /// mantissa or the scale is refused, never rounded.
+    fn from_str(s: &str) -> Result<Decimal, ValueError> {
+        let bad = || ValueError::InvalidDecimal(s.chars().take(64).collect());
+        let (body, exp) = match s.find(['e', 'E']) {
+            Some(i) => (&s[..i], s[i + 1..].parse::<i64>().map_err(|_| bad())?),
+            None => (s, 0),
+        };
+        let (neg, body) = match body.as_bytes().first() {
+            Some(b'-') => (true, &body[1..]),
+            Some(b'+') => (false, &body[1..]),
+            _ => (false, body),
+        };
+        let (int, frac) = body.split_once('.').unwrap_or((body, ""));
+        if (int.is_empty() && frac.is_empty())
+            || !int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit())
+        {
+            return Err(bad());
+        }
+        let mut mantissa: i128 = 0;
+        for b in int.bytes().chain(frac.bytes()) {
+            mantissa = mantissa
+                .checked_mul(10)
+                .and_then(|m| m.checked_add(i128::from(b - b'0')))
+                .ok_or_else(bad)?;
+        }
+        // The scale is the fraction's length less the exponent; a negative
+        // one is whole tens, folded into the mantissa. The work is bounded
+        // by what a mantissa holds, never by the exponent as written: zero
+        // is zero at any power of ten, and nothing else survives 39 tens.
+        let mut scale = (frac.len() as i64).checked_sub(exp).ok_or_else(bad)?;
+        if mantissa == 0 {
+            scale = scale.max(0);
+        } else if scale < -39 {
+            return Err(bad());
+        }
+        while scale < 0 {
+            mantissa = mantissa.checked_mul(10).ok_or_else(bad)?;
+            scale += 1;
+        }
+        let scale = u32::try_from(scale).map_err(|_| bad())?;
+        Ok(Decimal::new(if neg { -mantissa } else { mantissa }, scale))
+    }
+}
+
 impl fmt::Display for Decimal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.scale == 0 {
@@ -330,6 +380,12 @@ impl Value {
 
     /// Append the order-preserving encoding of this value to `out`.
     pub fn encode_into(&self, out: &mut Vec<u8>) {
+        self.key_into::<false>(out);
+    }
+
+    // Specialize the decimal arm at compile time. Other scalar keys still
+    // dispatch on the value tag only once.
+    fn key_into<const EXACT: bool>(&self, out: &mut Vec<u8>) {
         match self {
             Value::Null => out.push(tag::NULL),
             Value::Bool(b) => {
@@ -350,7 +406,11 @@ impl Value {
             }
             Value::Decimal(d) => {
                 out.push(tag::DECIMAL);
-                encode_f64(d.to_f64(), out);
+                if EXACT {
+                    encode_bytes(&d.exact_bytes(), out);
+                } else {
+                    encode_f64(d.to_f64(), out);
+                }
             }
             Value::String(s) => {
                 out.push(tag::STRING);
@@ -367,7 +427,7 @@ impl Value {
             Value::Array(items) => {
                 out.push(tag::ARRAY);
                 for item in items {
-                    item.encode_into(out);
+                    item.key_into::<EXACT>(out);
                 }
                 out.push(tag::END);
             }
@@ -375,7 +435,7 @@ impl Value {
                 out.push(tag::DOCUMENT);
                 for (k, v) in &doc.0 {
                     encode_bytes(k.as_bytes(), out);
-                    v.encode_into(out);
+                    v.key_into::<EXACT>(out);
                 }
                 out.push(tag::END);
             }
@@ -399,28 +459,16 @@ impl Value {
 
     /// Append [`Value::encode_exact_key`] to `out`.
     pub fn encode_exact_into(&self, out: &mut Vec<u8>) {
-        match self {
-            Value::Decimal(d) => {
-                out.push(tag::DECIMAL);
-                encode_bytes(&d.exact_bytes(), out);
-            }
-            Value::Array(items) => {
-                out.push(tag::ARRAY);
-                for item in items {
-                    item.encode_exact_into(out);
-                }
-                out.push(tag::END);
-            }
-            Value::Document(doc) => {
-                out.push(tag::DOCUMENT);
-                for (k, v) in &doc.0 {
-                    encode_bytes(k.as_bytes(), out);
-                    v.encode_exact_into(out);
-                }
-                out.push(tag::END);
-            }
-            scalar => scalar.encode_into(out),
+        self.key_into::<true>(out);
+    }
+
+    /// The equality key of a borrowed tuple, without cloning the values.
+    pub fn encode_exact_array_into<'a>(items: impl IntoIterator<Item = &'a Value>, out: &mut Vec<u8>) {
+        out.push(tag::ARRAY);
+        for item in items {
+            item.encode_exact_into(out);
         }
+        out.push(tag::END);
     }
 
     /// Whether a decimal occurs in this value at any depth (the one case
@@ -959,6 +1007,32 @@ pub fn encoded_array_prefix(key: &[u8], n: usize) -> Option<&[u8]> {
     Some(&key[..pos])
 }
 
+/// The row key an index entry names, as the entry holds it: the component
+/// after its first `values` ones, bytes, and the last, every `0x00` of it
+/// followed by a `0xFF` ([`Value::encode_key`]'s escape). `None` where the
+/// components cannot be told apart: a value that is an array or a document
+/// (see [`encoded_array_prefix`]), a key that is no entry. (An entry's values
+/// are as many as its index has columns, so a `0x00` among them is a NULL.)
+pub fn entry_row_key_escaped(entry: &[u8], values: usize) -> Option<&[u8]> {
+    let mut rest = entry.strip_prefix(&[tag::ARRAY])?;
+    for _ in 0..values {
+        let (&t, body) = rest.split_first()?;
+        let skip = match t {
+            tag::NULL => 0,
+            tag::BOOL => 1,
+            tag::INT | tag::TIMESTAMP | tag::FLOAT | tag::DECIMAL => 8,
+            tag::UUID => 16,
+            tag::STRING | tag::BYTES => skip_escaped_bytes(body)?,
+            _ => return None,
+        };
+        rest = body.get(skip..)?;
+    }
+    // Its terminator, then the array's own: nothing follows it.
+    let row = rest.strip_prefix(&[tag::BYTES])?.strip_suffix(&[0, 0, 0])?;
+    debug_assert_eq!(skip_escaped_bytes(&rest[1..]), Some(row.len() + 2));
+    Some(row)
+}
+
 /// Length of one `encode_bytes` encoding (escaped body + `0x00 0x00`
 /// terminator) at the start of `b`; `None` if malformed or truncated.
 fn skip_escaped_bytes(b: &[u8]) -> Option<usize> {
@@ -1048,6 +1122,42 @@ pub fn note_key_types(key: &[u8], seen: &mut [u16; KEY_POSITIONS]) {
 /// terminator (the array tag and whole scalar components). `None` when it
 /// is anything else, or holds a nested array or document.
 pub fn key_prefix_positions(prefix: &[u8]) -> Option<usize> {
+    scalar_positions::<false>(prefix)
+}
+
+/// The type tags of the leading components of `key` (an ARRAY key, whole or
+/// cut anywhere), each with the offset of its byte: up to the last one that
+/// can be reached. Nothing for any other key.
+pub fn key_tags(key: &[u8]) -> impl Iterator<Item = (usize, u8)> + '_ {
+    let mut pos = (key.first() == Some(&tag::ARRAY)).then_some(1usize);
+    std::iter::from_fn(move || {
+        let at = pos?;
+        let t = *key.get(at)?;
+        let len = match t {
+            tag::NULL => Some(0),
+            tag::BOOL => Some(1),
+            tag::INT | tag::TIMESTAMP | tag::FLOAT | tag::DECIMAL => Some(8),
+            tag::UUID => Some(16),
+            tag::STRING | tag::BYTES => skip_escaped_bytes(&key[at + 1..]),
+            _ => None,
+        };
+        pos = len.map(|n| at + 1 + n);
+        Some((at, t))
+    })
+}
+
+/// Whether a stored row key proves its scalar values without reading the
+/// document. Decimal keys retain only a float projection, including keys
+/// written by older versions. Nested keys cannot be walked unambiguously.
+#[inline]
+pub fn exact_scalar_key(key: &[u8]) -> bool {
+    if key.len() == 11 && key[1] == tag::INT {
+        return true; // [array, int, eight bytes, end]
+    }
+    key.strip_suffix(&[tag::END]).and_then(scalar_positions::<true>).is_some()
+}
+
+fn scalar_positions<const EXACT: bool>(prefix: &[u8]) -> Option<usize> {
     if prefix.first() != Some(&tag::ARRAY) {
         return None;
     }
@@ -1056,6 +1166,7 @@ pub fn key_prefix_positions(prefix: &[u8]) -> Option<usize> {
         let t = prefix[pos];
         pos += 1;
         let skip = match t {
+            tag::NULL | tag::DECIMAL if EXACT => return None,
             tag::NULL => 0,
             tag::BOOL => 1,
             tag::INT | tag::TIMESTAMP | tag::FLOAT | tag::DECIMAL => 8,
@@ -1109,6 +1220,8 @@ pub(crate) fn encode_bytes(bytes: &[u8], out: &mut Vec<u8>) {
 pub enum ValueError {
     #[error("invalid UUID: {0}")]
     InvalidUuid(String),
+    #[error("invalid decimal: {0}")]
+    InvalidDecimal(String),
     #[error("value out of range for {0}")]
     OutOfRange(&'static str),
     #[error("cannot represent value as JSON: {0}")]
@@ -1796,6 +1909,19 @@ mod tests {
         assert!(seen[1..].iter().all(|s| *s == KEY_TYPES_ANY));
         // An unknown tag.
         assert_eq!(types_of(&[tag::ARRAY, 0x7f, 0x00]), [KEY_TYPES_ANY; KEY_POSITIONS]);
+    }
+
+    #[test]
+    fn exact_key_checks_component_tags_only() {
+        let mut items = vec![Value::Int(i64::from(tag::DECIMAL)); 10];
+        assert!(exact_scalar_key(&pk_key(items.clone())));
+        items.push(Value::Bytes(vec![0, tag::DECIMAL, 0]));
+        assert!(exact_scalar_key(&pk_key(items.clone())));
+        items.push(Value::Decimal(Decimal::new(2, 0)));
+        assert!(!exact_scalar_key(&pk_key(items)));
+        assert!(!exact_scalar_key(&pk_key(vec![Value::Array(vec![])])));
+        assert!(exact_scalar_key(&pk_key(vec![Value::Int(2)])));
+        assert!(!exact_scalar_key(&pk_key(vec![Value::Decimal(Decimal::new(2, 0))])));
     }
 
     #[test]

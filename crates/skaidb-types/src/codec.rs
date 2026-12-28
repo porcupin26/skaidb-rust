@@ -307,6 +307,30 @@ impl Value {
         vals_out: &mut Vec<Option<Value>>,
         spans: &mut Vec<Option<(usize, usize)>>,
     ) -> Result<bool, ValueError> {
+        Self::scan_group::<S, false>(bytes, key_fields, val_fields, key_out, vals_out, spans)
+    }
+
+    /// Like [`Self::scan_group_row`], with the equality-only tuple key of
+    /// [`Value::encode_exact_array_into`]. Never use this for an index cursor.
+    pub fn scan_exact_group_row<S: AsRef<str>>(
+        bytes: &[u8],
+        key_fields: &[S],
+        val_fields: &[S],
+        key_out: &mut Vec<u8>,
+        vals_out: &mut Vec<Option<Value>>,
+        spans: &mut Vec<Option<(usize, usize)>>,
+    ) -> Result<bool, ValueError> {
+        Self::scan_group::<S, true>(bytes, key_fields, val_fields, key_out, vals_out, spans)
+    }
+
+    fn scan_group<S: AsRef<str>, const EXACT: bool>(
+        bytes: &[u8],
+        key_fields: &[S],
+        val_fields: &[S],
+        key_out: &mut Vec<u8>,
+        vals_out: &mut Vec<Option<Value>>,
+        spans: &mut Vec<Option<(usize, usize)>>,
+    ) -> Result<bool, ValueError> {
         vals_out.clear();
         vals_out.resize(val_fields.len(), None);
         spans.clear();
@@ -355,7 +379,7 @@ impl Value {
             for span in spans.iter() {
                 match span {
                     None => key_out.push(ktag::NULL),
-                    Some((a, b)) => transcode_key_value(&bytes[*a..*b], key_out)?,
+                    Some((a, b)) => transcode_key_value::<EXACT>(&bytes[*a..*b], key_out)?,
                 }
             }
             key_out.push(ktag::END);
@@ -534,13 +558,13 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Append the order-preserving KEY encoding of one stored VALUE encoding —
-/// byte-identical to `decode_value(bytes)?.encode_into(out)` for every value,
+/// Append the ordered or exact key of one stored value,
+/// byte-identical to decoding and using the corresponding key encoder,
 /// without materializing the `Value` (scalars transcode in place; nested
 /// arrays/documents, rare as group keys, fall back to decode-then-encode).
 /// Byte-parity with the decode path is pinned by
 /// `scan_group_row_key_matches_decoded_encode`.
-fn transcode_key_value(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), ValueError> {
+fn transcode_key_value<const EXACT: bool>(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), ValueError> {
     use crate::value::tag as ktag;
     let mut cur = Cursor { bytes, pos: 0 };
     let t = cur.u8()?;
@@ -565,7 +589,12 @@ fn transcode_key_value(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), ValueError
             m.copy_from_slice(cur.take(16)?);
             let scale = cur.u32()?;
             out.push(ktag::DECIMAL);
-            crate::value::encode_f64(Decimal::new(i128::from_le_bytes(m), scale).to_f64(), out);
+            let d = Decimal::new(i128::from_le_bytes(m), scale);
+            if EXACT {
+                crate::value::encode_bytes(&d.exact_bytes(), out);
+            } else {
+                crate::value::encode_f64(d.to_f64(), out);
+            }
         }
         tag::STRING => {
             let len = cur.u32()? as usize;
@@ -594,7 +623,12 @@ fn transcode_key_value(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), ValueError
         }
         tag::ARRAY | tag::DOCUMENT => {
             let mut cur = Cursor { bytes, pos: 0 };
-            decode_value(&mut cur)?.encode_into(out);
+            let value = decode_value(&mut cur)?;
+            if EXACT {
+                value.encode_exact_into(out);
+            } else {
+                value.encode_into(out);
+            }
         }
         _ => return Err(ValueError::UnrepresentableJson("unknown value tag")),
     }
@@ -1061,6 +1095,10 @@ mod tests {
             let mut want_key = Vec::new();
             Value::encode_array_key_into([v], &mut want_key);
             assert_eq!(key, want_key, "key mismatch for {v:?}");
+            key.clear();
+            Value::scan_exact_group_row(&bytes, &["g"], &["v", "g"], &mut key, &mut vals, &mut spans)
+                .unwrap();
+            assert_eq!(key, Value::Array(vec![v.clone()]).encode_exact_key());
             assert_eq!(vals, vec![Some(Value::Int(3)), Some(v.clone())]);
         }
 

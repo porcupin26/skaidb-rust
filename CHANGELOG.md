@@ -3,6 +3,10 @@
 Each entry is a sync of the skaidb monorepo at that version; the driver's
 features and fixes ship with skaidb releases (see <https://skaidb.org>).
 
+## v0.369.4 — 2026-12-28
+
+Mirror of skaidb 0.369.4.
+
 ## v0.349.0 — 2026-11-16
 
 Mirror of skaidb 0.349.0.

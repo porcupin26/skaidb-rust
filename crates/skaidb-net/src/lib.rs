@@ -422,7 +422,7 @@ pub fn accept_tls(tcp: TcpStream, cfg: Arc<ServerConfig>) -> io::Result<Stream> 
     let mut conn = ServerConnection::new(cfg).map_err(tls_io_err)?;
     let mut tcp = tcp;
     while conn.is_handshaking() {
-        conn.complete_io(&mut tcp)?;
+        retry_interrupted(|| conn.complete_io(&mut tcp))?;
     }
     Ok(Stream::ServerTls(Box::new(StreamOwned::new(conn, tcp))))
 }
@@ -484,7 +484,7 @@ pub fn connect_tls(
     let mut conn = ClientConnection::new(cfg, name).map_err(tls_io_err)?;
     let mut tcp = tcp;
     while conn.is_handshaking() {
-        conn.complete_io(&mut tcp)?;
+        retry_interrupted(|| conn.complete_io(&mut tcp))?;
     }
     Ok(Stream::ClientTls(Box::new(StreamOwned::new(conn, tcp))))
 }
@@ -495,8 +495,23 @@ pub fn connect_tls(
 /// the peeked byte stays in the socket buffer for the real reader.
 pub fn peek_is_tls(tcp: &TcpStream) -> io::Result<bool> {
     let mut b = [0u8; 1];
-    let n = tcp.peek(&mut b)?;
+    let n = retry_interrupted(|| tcp.peek(&mut b))?;
     Ok(n == 1 && b[0] == 0x16)
+}
+
+/// Run `op` until it ends other than `ErrorKind::Interrupted`: a blocking
+/// socket call a signal interrupted (`EINTR` — a socket with a timeout
+/// returns it when the process is stopped and continued, whatever
+/// `SA_RESTART` says) is not a transport error. The standard library's
+/// `read_exact`, `read_to_end`, `read_line` and `write_all` already retry;
+/// this is for the calls they do not wrap (a peek, a TLS handshake step).
+pub fn retry_interrupted<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match op() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            r => return r,
+        }
+    }
 }
 
 fn tls_io_err(e: rustls::Error) -> io::Error {
@@ -562,6 +577,23 @@ mod insecure {
 
 #[cfg(test)]
 mod tests {
+
+    /// A call a signal interrupted is made again; any other outcome ends it.
+    #[test]
+    fn an_interrupted_call_is_made_again() {
+        let mut calls = 0;
+        let r = super::retry_interrupted(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(r.unwrap(), 3);
+        let r: io::Result<()> = super::retry_interrupted(|| Err(io::ErrorKind::ConnectionReset.into()));
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+    }
     /// RFC 5929: the binding is the prefixed certificate hash, with the
     /// hash chosen by the certificate's signature algorithm.
     #[test]

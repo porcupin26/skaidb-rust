@@ -59,6 +59,14 @@ public:
     using Error::Error;
 };
 
+/* A statement the connection was lost under and that was not sent again:
+ * the server may have applied it, or not (skaidb_execute in skaidb.h).
+ * Check before running it again; the next call dials. */
+class OutcomeUnknown : public Error {
+public:
+    using Error::Error;
+};
+
 enum class Consistency : int { One = SKAIDB_ONE, Quorum = SKAIDB_QUORUM, All = SKAIDB_ALL };
 
 enum class Type : int {
@@ -126,6 +134,7 @@ inline std::string last_error() {
 inline void check(skaidb_status_t s) {
     if (s == SKAIDB_OK) return;
     if (skaidb_last_error_is_transaction_conflict()) throw TransactionConflict(s, last_error());
+    if (skaidb_last_error_is_outcome_unknown()) throw OutcomeUnknown(s, last_error());
     throw Error(s, last_error());
 }
 
@@ -636,6 +645,9 @@ public:
         skaidb_client_set_consistency(p_.get(), static_cast<skaidb_consistency_t>(c));
     }
     void set_scan_budget_rows(std::uint64_t rows) { detail::check(skaidb_client_set_scan_budget_rows(p_.get(), rows)); }
+    /* SET SEARCH WAIT ON (true) / DEFAULT (false): writes answer once
+     * searchable; replayed after reconnects, reset by a pool. */
+    void set_search_wait(bool on) { detail::check(skaidb_client_set_search_wait(p_.get(), on ? 1 : 0)); }
     std::string endpoint() const { return detail::take(skaidb_client_endpoint_dup(p_.get())); }
     void add_endpoints(const std::vector<std::string> &endpoints) {
         auto eps = detail::c_strings(endpoints);

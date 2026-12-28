@@ -3,9 +3,12 @@
 //! A synchronous client over the binary fast-path protocol ([`skaidb_proto`]).
 //! A [`Client`] holds one or more candidate endpoints: on connect it prefers the
 //! **nearest reachable** node (lowest TCP-connect latency) and keeps the rest as
-//! failover targets. If the live connection drops mid-session, [`Client::execute`]
-//! transparently reconnects to another endpoint and retries once, so a single
-//! node dying does not take the session down when peers are available.
+//! failover targets. If the live connection drops mid-session, the next
+//! statement transparently reconnects to another endpoint, so a single node
+//! dying does not take the session down when peers are available. The
+//! statement the connection was lost under is sent again only when it is a
+//! read: anything else may have been applied already, and fails saying so
+//! ([`DriverError::is_outcome_unknown`]).
 //!
 //! What a session keeps on its connection — its database, a consistency
 //! override, a scan budget — the client notes and gives back to every
@@ -72,6 +75,13 @@ impl DriverError {
     pub fn is_transaction_conflict(&self) -> bool {
         matches!(self, DriverError::Server(msg) if msg.starts_with(TRANSACTION_CONFLICT_PREFIX))
     }
+
+    /// Whether this is a statement the connection was lost under and that
+    /// was not sent again ([`OUTCOME_UNKNOWN_PREFIX`]): it may have been
+    /// applied, or not. Check before running it again.
+    pub fn is_outcome_unknown(&self) -> bool {
+        matches!(self, DriverError::Io(e) if e.to_string().starts_with(OUTCOME_UNKNOWN_PREFIX))
+    }
 }
 
 /// The error of a statement that finds its connection lost with a
@@ -88,6 +98,21 @@ const LOST_BEFORE_COMMIT: &str =
 /// The error of a `COMMIT` the connection was lost under.
 const LOST_UNDER_COMMIT: &str = "connection lost under the COMMIT of a transaction: the outcome is \
      unknown (the server may have applied it before its reply went missing)";
+
+/// The start of the error of a statement the connection was lost under
+/// that is not sent again (docs/PROTOCOL.md §6, rule 16): the server may
+/// have run it before the loss — a write may be applied, or not. Only a
+/// read is sent again on a new connection; the next statement dials as
+/// usual. See [`DriverError::is_outcome_unknown`].
+pub const OUTCOME_UNKNOWN_PREFIX: &str = "connection lost; the statement may or may not have been applied";
+
+/// The error of a statement lost under its connection and not sent again
+/// ([`OUTCOME_UNKNOWN_PREFIX`]).
+fn outcome_unknown(error: &io::Error) -> DriverError {
+    lost_transaction(format!(
+        "{OUTCOME_UNKNOWN_PREFIX} (it was not sent again: only a read is; {error})"
+    ))
+}
 
 fn lost_transaction(message: impl Into<String>) -> DriverError {
     DriverError::Io(io::Error::new(io::ErrorKind::ConnectionAborted, message.into()))
@@ -192,6 +217,11 @@ pub struct Client {
     /// none, or `SET SCAN BUDGET DEFAULT` cleared it. (Tightening-only
     /// server-side, so sending it again can never widen anything.)
     scan_budget: Option<String>,
+    /// The session's search wait, kept the same way: the last `SET SEARCH
+    /// WAIT …` statement accepted, whether the application sent it or
+    /// [`Client::set_search_wait`] did. `None`: none, or `SET SEARCH WAIT
+    /// OFF` / `DEFAULT` cleared it.
+    search_wait: Option<String>,
     /// For a pooled connection: the session state its pool hands it out
     /// in. A borrower's statements move the fields above; the pool puts
     /// the connection back before the next borrower gets it
@@ -229,6 +259,7 @@ struct Home {
     database: Option<String>,
     consistency_override: Option<String>,
     scan_budget: Option<String>,
+    search_wait: Option<String>,
     /// The level requests carry by default ([`Client::set_consistency`]).
     default_consistency: Consistency,
 }
@@ -451,6 +482,7 @@ impl Client {
                         database: None,
                         consistency_override: None,
                         scan_budget: None,
+                        search_wait: None,
                         home: None,
                         link,
                         in_transaction: false,
@@ -596,6 +628,7 @@ impl Client {
             database: self.database.clone(),
             consistency_override: self.consistency_override.clone(),
             scan_budget: self.scan_budget.clone(),
+            search_wait: self.search_wait.clone(),
             default_consistency: self.default_consistency,
         });
         self
@@ -644,6 +677,13 @@ impl Client {
             }
             self.scan_budget = home.scan_budget;
         }
+        if self.search_wait != home.search_wait {
+            let back = home.search_wait.as_deref().unwrap_or("SET SEARCH WAIT DEFAULT");
+            if self.session_statement(back).is_err() {
+                return false;
+            }
+            self.search_wait = home.search_wait;
+        }
         if self.consistency_override != home.consistency_override {
             let back = home.consistency_override.as_deref().unwrap_or("SET CONSISTENCY DEFAULT");
             if self.session_statement(back).is_err() {
@@ -656,8 +696,8 @@ impl Client {
 
     /// Give the session on a connection just dialed its state back,
     /// before anything else is sent on it: the database, then the noted
-    /// `SET CONSISTENCY`, then the noted `SET SCAN BUDGET` — each only if
-    /// there is one. `entering`: the statement this dial is made for is
+    /// `SET CONSISTENCY`, then the noted `SET SCAN BUDGET`, then the noted
+    /// `SET SEARCH WAIT` — each only if there is one. `entering`: the statement this dial is made for is
     /// itself a `USE`, and the database it leaves is not entered first.
     /// That database may be gone, dropped while the connection was down;
     /// entered first, its error would fail every statement from then on,
@@ -666,7 +706,7 @@ impl Client {
         if let (false, Some(database)) = (entering, &self.database) {
             self.session_statement(&use_statement(database))?;
         }
-        let settings = [self.consistency_override.clone(), self.scan_budget.clone()];
+        let settings = [self.consistency_override.clone(), self.scan_budget.clone(), self.search_wait.clone()];
         for setting in settings.into_iter().flatten() {
             self.session_statement(&setting)?;
         }
@@ -723,6 +763,18 @@ impl Client {
         self.execute(&sql).map(|_| ())
     }
 
+    /// Set (and remember) the session's search wait: with `true`, an
+    /// INSERT, UPDATE or DELETE outside a transaction answers once its rows
+    /// are searchable on the members its write level covers (bounded by
+    /// the server's statement timeout); with `false` writes answer when
+    /// applied, searchable near-real-time. Executes `SET SEARCH WAIT ON` /
+    /// `SET SEARCH WAIT DEFAULT` now and REPLAYS the setting after every
+    /// reconnect; it and a `SET SEARCH WAIT …` the application sends are
+    /// one setting.
+    pub fn set_search_wait(&mut self, on: bool) -> Result<(), DriverError> {
+        self.execute(if on { "SET SEARCH WAIT ON" } else { "SET SEARCH WAIT DEFAULT" }).map(|_| ())
+    }
+
     pub fn execute(&mut self, sql: &str) -> Result<Response, DriverError> {
         self.execute_with(sql, self.default_consistency)
     }
@@ -753,8 +805,11 @@ impl Client {
     /// least one); the last conflict is returned.
     ///
     /// An error from `body` rolls the transaction back and is returned as
-    /// it is, never retried. If the `BEGIN` is refused, `body` does not
-    /// run. A connection lost while the transaction is open is not
+    /// it is, never retried; so is a `COMMIT` refused for anything but a
+    /// conflict, after a `ROLLBACK` that ends what a server before 0.354.8
+    /// may have left open (if that is refused too, the connection is given
+    /// up and the next statement dials). If the `BEGIN` is refused, `body`
+    /// does not run. A connection lost while the transaction is open is not
     /// replaced, and the error is returned: lost under a statement of
     /// `body`, nothing was committed, and the error of the `COMMIT` says
     /// so if `body` went on to return normally; lost under the `COMMIT`
@@ -802,8 +857,10 @@ impl Client {
                 }
             };
             left -= 1;
+            // A COMMIT that failed has ended the transaction too: refused
+            // as a conflict on every server, and refused any other way it
+            // is followed by a ROLLBACK (`end_refused_commit`).
             let committed = self.execute("COMMIT");
-            // A COMMIT that failed has ended the transaction too.
             self.in_transaction = false;
             match committed {
                 Ok(_) => return Ok(out),
@@ -814,12 +871,15 @@ impl Client {
     }
 
     /// Execute a statement at an explicit consistency level. If the live
-    /// connection has dropped, fail over to another endpoint and retry once.
+    /// connection has dropped, fail over to another endpoint.
     ///
     /// A connection the peer closed while it sat idle is found before the
     /// statement is written and replaced first, so the statement is sent
-    /// once. One that fails under the statement is replaced and the
-    /// statement sent again — it may have run already. With a transaction
+    /// once. One that fails under the statement may have run it already:
+    /// a read is sent again on a new connection, and anything else — a
+    /// write, a `CALL`, a DDL statement — fails with an error that says
+    /// so ([`DriverError::is_outcome_unknown`]), and the next statement
+    /// dials (docs/PROTOCOL.md §6, rule 16). With a transaction
     /// open neither happens: the transaction was lost with the connection,
     /// every statement fails with the connection error, and the
     /// application ends it — its `ROLLBACK` succeeds without being sent,
@@ -836,7 +896,7 @@ impl Client {
         }
         let out = match self.try_execute(sql, consistency) {
             // A broken pipe / reset / EOF means the node went away — try a peer.
-            Err(DriverError::Io(e)) => match self.lost_under(&e, change.as_ref())? {
+            Err(DriverError::Io(e)) => match self.lost_sent(&e, change.as_ref(), resend_safe(sql))? {
                 Some(answered) => return Ok(answered),
                 None => self.try_execute(sql, consistency),
             },
@@ -844,7 +904,12 @@ impl Client {
         };
         match &out {
             Ok(_) => self.accepted(sql, change),
-            Err(DriverError::Server(_)) => self.note(change, false),
+            Err(e @ DriverError::Server(_)) => {
+                if matches!(change, Some(SessionChange::Commit)) && !e.is_transaction_conflict() {
+                    self.end_refused_commit();
+                }
+                self.note(change, false)
+            }
             Err(_) => {}
         }
         // A `USE` whose dial left the session database out, and which was
@@ -889,12 +954,12 @@ impl Client {
     /// session semantics (a `USE` mid-batch affects the statements after
     /// it). Responses are correlated by request id, and per-statement
     /// failures come back **inline** as [`Response::Error`] entries — a
-    /// failed statement does not stop the ones after it. The whole batch is
-    /// retried once on a fresh connection if the node dies mid-flight (same
-    /// idempotency caveat as [`Client::execute_with`]) — unless a
-    /// transaction was open when the batch was sent: then the batch fails
-    /// with the connection error, like any statement of a lost
-    /// transaction. Servers older than the tagged-request opcode fail the
+    /// failed statement does not stop the ones after it. If the node dies
+    /// mid-flight the whole batch is sent again on a fresh connection when
+    /// every statement in it is a read; otherwise it fails with the
+    /// outcome-unknown error of [`Client::execute_with`] — and with a
+    /// transaction open when the batch was sent, with the connection
+    /// error, like any statement of a lost transaction. Servers older than the tagged-request opcode fail the
     /// batch with "server too old".
     pub fn pipeline_with(
         &mut self,
@@ -907,7 +972,7 @@ impl Client {
         self.ready(None)?;
         let out = match self.try_pipeline(stmts, consistency) {
             Err(DriverError::Io(e)) => {
-                self.lost_under(&e, None)?;
+                self.lost_sent(&e, None, stmts.iter().all(|sql| resend_safe(sql)))?;
                 self.try_pipeline(stmts, consistency)
             }
             other => other,
@@ -1082,8 +1147,9 @@ impl Client {
     /// Execute a prepared statement at an explicit consistency. Prepared ids
     /// are per-connection, so a handle from a connection that has been
     /// replaced — under this call or any earlier one — is transparently
-    /// re-prepared on the current connection (updating `stmt`); a failover
-    /// under this call retries once.
+    /// re-prepared on the current connection (updating `stmt`). A
+    /// connection lost under this call is replaced and the statement sent
+    /// again only when it is a read, as [`Client::execute_with`] does.
     pub fn execute_prepared_with(
         &mut self,
         stmt: &mut Prepared,
@@ -1098,7 +1164,7 @@ impl Client {
         };
         let out = match self.roundtrip(&req) {
             Err(DriverError::Io(e)) => {
-                self.lost_under(&e, None)?;
+                self.lost_sent(&e, None, resend_safe(&stmt.sql))?;
                 *stmt = self.prepare(&stmt.sql)?;
                 self.roundtrip(&ClientRequest::Execute {
                     id: stmt.id,
@@ -1118,7 +1184,8 @@ impl Client {
     /// round-trip (the `executemany` wire op) at the default consistency.
     /// Returns the total affected count. Each row autocommits like a looped
     /// `execute_prepared`; on a failure the server error names the row and
-    /// earlier rows stay applied.
+    /// earlier rows stay applied. A connection lost under it sends the
+    /// rows again only for a read ([`Client::execute_with`]).
     pub fn execute_batch(
         &mut self,
         stmt: &mut Prepared,
@@ -1133,7 +1200,7 @@ impl Client {
         };
         let resp = match self.roundtrip(&req) {
             Err(DriverError::Io(e)) => {
-                self.lost_under(&e, None)?;
+                self.lost_sent(&e, None, resend_safe(&stmt.sql))?;
                 *stmt = self.prepare(&stmt.sql)?;
                 self.roundtrip(&ClientRequest::ExecuteBatch {
                     id: stmt.id,
@@ -1203,6 +1270,25 @@ impl Client {
         if let Some(link) = &mut self.link {
             link.broken = true;
             link.pool.failed(&self.connected);
+        }
+    }
+
+    /// After a `COMMIT` the server refused for anything but a conflict: a
+    /// `ROLLBACK`. A server before 0.354.8 may leave the transaction open
+    /// then (docs/PROTOCOL.md §6, rule 6) — after a wait for a row a
+    /// PostgreSQL-port transaction held that gave up, a privilege revoked
+    /// since `BEGIN`, a node turned read-only, the ops gate — and the next
+    /// statement would run inside it: acknowledged, and never committed. A
+    /// later server ends the transaction itself, and with nothing open the
+    /// `ROLLBACK` is answered with success (rule 8). Refused too, the
+    /// connection is given up: its socket is shut, which ends the session
+    /// and whatever is open in it, and the next statement dials. The
+    /// `COMMIT`'s error is the one the application hears. (A conflict has
+    /// ended the transaction on every server; a `COMMIT` lost with its
+    /// connection sends nothing more — rule 7.)
+    fn end_refused_commit(&mut self) {
+        if self.session_statement("ROLLBACK").is_err() {
+            self.lose();
         }
     }
 
@@ -1358,6 +1444,24 @@ impl Client {
         Ok(None)
     }
 
+    /// The connection failed (`error`) under a statement that had been
+    /// sent, so the server may have run it. `resend`: the statement may be
+    /// sent again ([`resend_safe`]). Outside a transaction one that may
+    /// not is not: the connection stays lost, the next statement dials
+    /// ([`Client::ready`]), and the error says the outcome is unknown
+    /// (docs/PROTOCOL.md §6, rule 16). Otherwise as [`Client::lost_under`].
+    fn lost_sent(
+        &mut self,
+        error: &io::Error,
+        change: Option<&SessionChange>,
+        resend: bool,
+    ) -> Result<Option<Response>, DriverError> {
+        if !(resend || self.in_transaction || self.begun) {
+            return Err(outcome_unknown(error));
+        }
+        self.lost_under(error, change)
+    }
+
     /// A statement succeeded: a pool with read-your-writes on remembers
     /// which member took a write, and what the statement set of the
     /// session's state is noted ([`Client::note`]).
@@ -1391,7 +1495,9 @@ impl Client {
     ///
     /// A transaction is noted from a `BEGIN` answered with success until
     /// its `COMMIT` or `ROLLBACK` is answered at all — a `COMMIT` the
-    /// server refuses has ended it too. It is not given back to a new
+    /// server refuses has ended it too (one refused for anything but a
+    /// conflict is followed by a `ROLLBACK` for servers before 0.354.8,
+    /// `end_refused_commit`). It is not given back to a new
     /// connection; it cannot be.
     fn note(&mut self, change: Option<SessionChange>, accepted: bool) {
         match change {
@@ -1403,6 +1509,7 @@ impl Client {
             }
             Some(SessionChange::Consistency(setting)) => self.consistency_override = setting,
             Some(SessionChange::ScanBudget(setting)) => self.scan_budget = setting,
+            Some(SessionChange::SearchWait(setting)) => self.search_wait = setting,
             Some(SessionChange::Begin) => self.begun = true,
             None => {}
         }
@@ -1426,7 +1533,9 @@ impl Client {
     /// stream). Failover applies only to sending the request — a connection
     /// found closed before it, or failing under the write; an endpoint
     /// dying mid-stream surfaces as an error from the iterator, and the caller
-    /// decides whether to re-run the query. Servers older than the
+    /// decides whether to re-run the query. A statement other than a read
+    /// lost before its first answer fails with the outcome-unknown error of
+    /// [`Client::execute_with`]. Servers older than the
     /// `QueryStream` opcode reject it with a server error; use
     /// [`Client::execute`] against those.
     pub fn query_stream_with(
@@ -1490,6 +1599,8 @@ impl Client {
                 self.lost_under(&e, change.as_ref())?;
                 return Ok(self.answered_here());
             }
+            // Lost under anything but a read: it may have run.
+            Err(DriverError::Io(e)) if !resend_safe(sql) => return Err(outcome_unknown(&e)),
             other => other?,
         };
         let resp = Response::decode(&payload)?;
@@ -1498,7 +1609,12 @@ impl Client {
             | Response::Mutation { .. }
             | Response::Ddl
             | Response::ResultSets { .. } => self.accepted(sql, change),
-            Response::Error(_) => self.note(change, false),
+            Response::Error(msg) => {
+                if matches!(change, Some(SessionChange::Commit)) && !msg.starts_with(TRANSACTION_CONFLICT_PREFIX) {
+                    self.end_refused_commit();
+                }
+                self.note(change, false)
+            }
             _ => {}
         }
         match resp {
@@ -2770,6 +2886,9 @@ enum SessionChange {
     Consistency(Option<String>),
     /// `SET SCAN BUDGET …`, kept the same way; `None` for `… DEFAULT`.
     ScanBudget(Option<String>),
+    /// `SET SEARCH WAIT ON`, kept the same way; `None` for `… OFF` and
+    /// `… DEFAULT`, which turn it off.
+    SearchWait(Option<String>),
     /// A statement whose first word is `BEGIN` (`BEGIN`, `BEGIN
     /// TRANSACTION`, `BEGIN ATOMIC …`): it opens a transaction.
     Begin,
@@ -2825,6 +2944,9 @@ fn session_change(sql: &str) -> Option<SessionChange> {
     if is(0, "SET") && is(1, "SCAN") && is(2, "BUDGET") {
         return Some(SessionChange::ScanBudget(kept(3)));
     }
+    if is(0, "SET") && is(1, "SEARCH") && is(2, "WAIT") {
+        return Some(SessionChange::SearchWait(is(3, "ON").then(|| text.to_string())));
+    }
     None
 }
 
@@ -2874,6 +2996,61 @@ fn strip_keyword<'a>(text: &'a str, word: &str) -> Option<&'a str> {
 /// Whether `sql` counts as a write: its first keyword, after whitespace,
 /// `--` / `/* */` comments and opening parentheses, is not a read keyword.
 fn is_write(sql: &str) -> bool {
+    let word = first_keyword(sql);
+    !READ_KEYWORDS.iter().any(|k| word.eq_ignore_ascii_case(k))
+}
+
+/// Leading keywords of the statements the driver sends again on a new
+/// connection when the one it was sent on is lost under it
+/// (docs/PROTOCOL.md §6, rule 16): reads, which apply nothing. Not `WITH`,
+/// which may lead an `UPDATE`, `DELETE` or `INSERT`.
+const RESEND_KEYWORDS: [&str; 6] = ["select", "show", "explain", "describe", "desc", "values"];
+
+/// Whether `sql` may be sent again after the connection it was sent on was
+/// lost under it — the server may have run it before the loss
+/// (docs/PROTOCOL.md §6, rule 16). A read may: running it twice applies
+/// nothing. So may a `USE` or a session setting the driver notes, which
+/// set the same state again, and a `BEGIN`: a transaction it opened ended
+/// with the connection, with nothing in it. A write, a `CALL`, a DDL
+/// statement, a `COMMIT` and anything the driver cannot read may not: it
+/// is reported as lost with its outcome unknown instead. A read that draws
+/// from a sequence (`nextval`, `setval`) is not a read here.
+fn resend_safe(sql: &str) -> bool {
+    match session_change(sql) {
+        Some(
+            SessionChange::Use(_)
+            | SessionChange::Consistency(_)
+            | SessionChange::ScanBudget(_)
+            | SessionChange::SearchWait(_)
+            | SessionChange::Begin,
+        ) => return true,
+        Some(_) => return false,
+        None => {}
+    }
+    let word = first_keyword(sql);
+    if !RESEND_KEYWORDS.iter().any(|k| word.eq_ignore_ascii_case(k)) {
+        return is_dry_run_report(sql);
+    }
+    let lower = sql.to_ascii_lowercase();
+    !(lower.contains("nextval") || lower.contains("setval"))
+}
+
+/// Whether `sql` is exactly `ALTER CLUSTER SET ROLE FORMAT <n> DRY RUN`
+/// (any case and spacing, a closing `;`): a report that changes nothing,
+/// though it opens with ALTER. The same statement without `DRY RUN` is the
+/// role-format switch and never matches.
+fn is_dry_run_report(sql: &str) -> bool {
+    let body = sql.trim().trim_end_matches(';');
+    let words: Vec<String> = body.split_ascii_whitespace().map(str::to_ascii_lowercase).collect();
+    matches!(
+        words.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+        ["alter", "cluster", "set", "role", "format", n, "dry", "run"] if n.bytes().all(|b| b.is_ascii_digit())
+    )
+}
+
+/// The first keyword of `sql`, after whitespace, `--` / `/* */` comments
+/// and opening parentheses.
+fn first_keyword(sql: &str) -> &str {
     let b = sql.as_bytes();
     let mut i = 0;
     while i < b.len() {
@@ -2894,8 +3071,7 @@ fn is_write(sql: &str) -> bool {
         .iter()
         .position(|c| !(c.is_ascii_alphabetic() || *c == b'_'))
         .map_or(b.len(), |j| i + j);
-    let word = &sql[i..end];
-    !READ_KEYWORDS.iter().any(|k| word.eq_ignore_ascii_case(k))
+    &sql[i..end]
 }
 
 /// Whether a failed dial says something about the member's health: a
@@ -3765,6 +3941,10 @@ mod tests {
             ("SET SCAN BUDGET ROWS 5", Some(ScanBudget(kept("SET SCAN BUDGET ROWS 5")))),
             ("SET SCAN BUDGET BYTES 4096 ROWS 9;", Some(ScanBudget(kept("SET SCAN BUDGET BYTES 4096 ROWS 9")))),
             ("Set Scan  Budget Default", Some(ScanBudget(None))),
+            ("SET SEARCH WAIT ON", Some(SearchWait(kept("SET SEARCH WAIT ON")))),
+            ("set search  wait on;", Some(SearchWait(kept("set search  wait on")))),
+            ("SET SEARCH WAIT OFF", Some(SearchWait(None))),
+            ("SET SEARCH WAIT DEFAULT", Some(SearchWait(None))),
             ("SET SCAN BUDGET ROWS 5; SET CONSISTENCY ALL", None),
             ("SET CONSISTENCY ALL; SELECT 1", None),
             ("SET CONFIG k = 'v'", None),
@@ -3986,6 +4166,52 @@ mod tests {
             "",
         ] {
             assert!(is_write(sql), "{sql}");
+        }
+    }
+
+    /// Only a read, a `USE` and a noted session setting are sent again
+    /// after the connection was lost under them (docs/PROTOCOL.md §6,
+    /// rule 16).
+    #[test]
+    fn only_a_read_is_sent_again() {
+        for sql in [
+            "SELECT 1",
+            "(SELECT a FROM t)",
+            "-- c\nSHOW TABLES",
+            "/* x */ EXPLAIN SELECT 1",
+            "EXPLAIN ANALYZE SELECT * FROM t",
+            "DESCRIBE t",
+            "VALUES (1)",
+            "USE app",
+            "SET CONSISTENCY ALL",
+            "SET SCAN BUDGET ROWS 10",
+            "SET SEARCH WAIT ON",
+            "set search wait default;",
+            "BEGIN",
+            "BEGIN ATOMIC",
+            "ALTER CLUSTER SET ROLE FORMAT 2 DRY RUN",
+            "  alter  cluster set role format 2\n dry run ; ",
+        ] {
+            assert!(resend_safe(sql), "{sql}");
+        }
+        for sql in [
+            "INSERT INTO t VALUES (1)",
+            "UPDATE t SET n = n + 1",
+            "DELETE FROM t",
+            "CREATE TABLE t (id INT PRIMARY KEY)",
+            "CALL p()",
+            "WITH g AS (SELECT id FROM t) DELETE FROM t WHERE id IN (SELECT id FROM g)",
+            "SELECT nextval('s')",
+            "select SETVAL('s', 5)",
+            "COMMIT",
+            "ROLLBACK",
+            "GRANT SELECT ON t TO u",
+            "ALTER CLUSTER SET ROLE FORMAT 2",
+            "ALTER CLUSTER SET ROLE FORMAT 2 DRY RUN; DROP TABLE t",
+            "-- only a comment",
+            "",
+        ] {
+            assert!(!resend_safe(sql), "{sql}");
         }
     }
 
